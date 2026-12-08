@@ -204,6 +204,7 @@ enum
   PROP_TLS_INTERACTION,
   PROP_RETRY_BACKOFF_FACTOR,
   PROP_RETRY_BACKOFF_MAX,
+  PROP_LIVE_RESUME,
 };
 
 enum
@@ -228,6 +229,7 @@ static guint gst_soup_http_src_signals[LAST_SIGNAL] = { 0 };
 #define DEFAULT_RETRIES              3
 #define DEFAULT_RETRY_BACKOFF_FACTOR 0.0
 #define DEFAULT_RETRY_BACKOFF_MAX    60.0
+#define DEFAULT_LIVE_RESUME          FALSE
 #define DEFAULT_SOUP_METHOD          NULL
 
 #define GROW_BLOCKSIZE_LIMIT 1
@@ -551,6 +553,15 @@ gst_soup_http_src_class_init (GstSoupHTTPSrcClass * klass)
           DEFAULT_RETRY_BACKOFF_MAX,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
   /**
+   * GstSoupHTTPSrc:live-resume:
+   *
+   * Reconnect an endless stream without a Range request after a read error.
+   */
+  g_object_class_install_property (gobject_class, PROP_LIVE_RESUME,
+      g_param_spec_boolean ("live-resume", "Live resume",
+          "Reconnect an endless stream without Range after a read error",
+          DEFAULT_LIVE_RESUME, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  /**
    * GstSoupHTTPSrc::accept-certificate:
    * @souphttpsrc: a #GstSoupHTTPSrc
    * @peer_cert: the peer's #GTlsCertificate
@@ -609,6 +620,7 @@ gst_soup_http_src_reset (GstSoupHTTPSrc * src)
   src->stop_position = -1;
   src->content_size = 0;
   src->have_body = FALSE;
+  src->live_resume_started = 0;
 
   src->reduce_blocksize_count = 0;
   src->increase_blocksize_count = 0;
@@ -631,6 +643,7 @@ gst_soup_http_src_init_retry_params (GstSoupHTTPSrc * src)
   src->retry.max = DEFAULT_RETRIES;
   src->retry.backoff_factor = DEFAULT_RETRY_BACKOFF_FACTOR;
   src->retry.backoff_max = DEFAULT_RETRY_BACKOFF_MAX;
+  src->live_resume = DEFAULT_LIVE_RESUME;
 }
 
 static void
@@ -859,6 +872,11 @@ gst_soup_http_src_set_property (GObject * object, guint prop_id,
       src->retry.backoff_max = g_value_get_double (value);
       GST_OBJECT_UNLOCK (src);
       break;
+    case PROP_LIVE_RESUME:
+      GST_OBJECT_LOCK (src);
+      src->live_resume = g_value_get_boolean (value);
+      GST_OBJECT_UNLOCK (src);
+      break;
     default:
       G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
       break;
@@ -961,6 +979,11 @@ gst_soup_http_src_get_property (GObject * object, guint prop_id,
     case PROP_RETRY_BACKOFF_MAX:
       GST_OBJECT_LOCK (src);
       g_value_set_double (value, src->retry.backoff_max);
+      GST_OBJECT_UNLOCK (src);
+      break;
+    case PROP_LIVE_RESUME:
+      GST_OBJECT_LOCK (src);
+      g_value_set_boolean (value, src->live_resume);
       GST_OBJECT_UNLOCK (src);
       break;
     default:
@@ -2090,6 +2113,34 @@ gst_soup_http_src_do_request (GstSoupHTTPSrc * src, const gchar * method)
   if (src->request_position == src->stop_position)
     return GST_FLOW_EOS;
 
+  /* Failed reconnects can each take a full timeout, so retries alone does
+   * not bound the time without data */
+  if (src->live_resume_started > 0 && src->timeout > 0 &&
+      g_get_monotonic_time () - src->live_resume_started >=
+      (gint64) src->timeout * G_USEC_PER_SEC) {
+    GST_WARNING_OBJECT (src, "Endless stream not back after %u seconds, "
+        "giving up", src->timeout);
+    return GST_FLOW_ERROR;
+  }
+
+  /* a byte offset means nothing to the server, so start a
+   * new plain request instead of a Range one */
+  GST_OBJECT_LOCK (src);
+  if (src->live_resume && !src->have_size && src->request_position > 0 &&
+      src->stop_position == (guint64) - 1) {
+    GST_OBJECT_UNLOCK (src);
+    GST_WARNING_OBJECT (src, "Endless stream interrupted after %"
+        G_GUINT64_FORMAT " bytes, reconnecting without Range; data between "
+        "the two connections is lost", src->read_position);
+    gst_element_post_message (GST_ELEMENT_CAST (src),
+        gst_message_new_element (GST_OBJECT_CAST (src),
+            gst_structure_new_empty ("souphttpsrc-live-resume")));
+    src->request_position = 0;
+    src->live_resume_started = g_get_monotonic_time ();
+  } else {
+    GST_OBJECT_UNLOCK (src);
+  }
+
   GST_LOG_OBJECT (src, "Running request for method: %s", method);
 
   if (src->msg) {
@@ -2452,8 +2503,13 @@ retry:
     }
   }
 
-  if (ret == GST_FLOW_OK)
+  if (ret == GST_FLOW_OK) {
     ret = gst_soup_http_src_read_buffer (src, outbuf);
+    if (ret == GST_FLOW_OK && src->live_resume_started > 0) {
+      GST_BUFFER_FLAG_SET (*outbuf, GST_BUFFER_FLAG_DISCONT);
+      src->live_resume_started = 0;
+    }
+  }
 
 done:
   GST_DEBUG_OBJECT (src, "Returning %d %s", ret, gst_flow_get_name (ret));

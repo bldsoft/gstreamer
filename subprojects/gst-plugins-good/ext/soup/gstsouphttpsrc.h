@@ -134,6 +134,11 @@ struct _GstSoupHTTPSrc {
   gint64 last_socket_read_time;
 
   Retry retry;
+
+  gboolean live_resume;        /* Reconnect an endless (no Content-Length)
+                                * stream without a Range header */
+  gint64 live_resume_started;  /* Monotonic time (us) the reconnects began,
+                                * 0 if the stream is not being resumed */
 };
 
 struct _GstSoupHTTPSrcClass {
